@@ -33,24 +33,41 @@ if ($SelfTest) {
 }
 
 $dir = $PSScriptRoot
-$session = (Get-Content "$dir\session.txt" -Raw).Trim()
+# session.txt: the my.shatelmobile.ir cookies, e.g. "r_token=...; s_id=...; f_id=..." (f_id optional)
+$cookies = Get-Content "$dir\session.txt" -Raw
+function Cookie($name) { if ($cookies -match "(?:^|[;\s])$name=([^;\s]+)") { $Matches[1] } }
 $msisdn = (Get-Content "$dir\msisdn.txt" -Raw).Trim()
 $out = "$env:TEMP\shatel-remained.json"
 $body = "$env:TEMP\shatel-body.json"   # body via file: PS 5.1 strips inner quotes from native args
-[IO.File]::WriteAllText($body, "{`"msisdn`":`"$msisdn`"}")
-$code = & curl.exe -s --noproxy '*' --max-time 60 -X POST https://my.shatelmobile.ir/remained `
-    -H 'X-Requested-With: XMLHttpRequest' -H 'Content-Type: application/json' `
-    -H "Cookie: session=$session" --data-binary "@$body" -o $out -w '%{http_code}'
 
-try { if ($code -ne '200') { throw "HTTP $code" }; $data = Get-Content $out -Raw -Encoding UTF8 | ConvertFrom-Json }
+function Api($path, $json, $token, [string[]]$form) {
+    $a = @('-s', '--noproxy', '*', '--max-time', '60', '-X', 'POST', "https://app.shatelmobile.ir$path", '-o', $out, '-w', '%{http_code}')
+    if ($token) { $a += '-H', "Authorization: Bearer $token" }
+    if ($json) { [IO.File]::WriteAllText($body, ($json | ConvertTo-Json -Compress)); $a += '-H', 'Content-Type: application/json', '--data-binary', "@$body" }
+    foreach ($f in $form) { $a += '-F', $f }
+    $script:code = & curl.exe @a
+    if ($script:code -ne '200') { throw "HTTP $($script:code) on $path" }
+    Get-Content $out -Raw -Encoding UTF8 | ConvertFrom-Json
+}
+
+try {
+    $refresh = Cookie r_token; $sid = Cookie s_id
+    if (-not ($refresh -and $sid)) { throw 'r_token or s_id missing in session.txt' }
+    $access = (Api '/api/token/refresh/' @{ refresh = $refresh; fiscal_id = "$(Cookie f_id)"; channel_type = 'pwa' }).access
+    if (-not $access) { throw 'token refresh returned no access token' }
+    $subs = (Api '/fetch_subscriptions/' @{ subscriber_id = $sid } $access).data.details
+    $num = $subs.PSObject.Properties.Name | Where-Object { $_.EndsWith($msisdn) } | Select-Object -First 1
+    if (-not $num) { throw "$msisdn not found in this account" }
+    $data = (Api "/getSubscriptionProfileFiltered/$($subs.$num.subscription_id)/" $null $access 'selfcareMode=true', 'pack=true', 'bonus=true', 'balance=true').data
+}
 catch {
-    $hint = if ($code -eq '000') { 'no connection to the server' } else { "session may have expired; update $dir\session.txt" }
+    $hint = if ($code -eq '000') { 'no connection to the server' } else { "login may have expired; update the cookies in $dir\session.txt" }
     Toast "$(Emoji 0x274C) Shatel check failed" "$_ - $hint"
     "$(Get-Date -f s) FAIL $_" | Add-Content "$dir\log.txt"
     exit 1
 }
 
-$mb = 0; foreach ($p in $data.internet_packages) { $mb += ToMB $p.remained }
+$mb = 0; foreach ($p in $data.internet_packages.child) { $mb += ToMB $p.remained }
 $mb = [math]::Round($mb)
 "$(Get-Date -f s) OK $mb MB" | Add-Content "$dir\log.txt"
 if ($mb -lt $ThresholdMB) { Toast "$(Emoji 0x1F6A8) Shatel internet low" "$mb MB left (below $ThresholdMB MB)" }
